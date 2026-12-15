@@ -1,0 +1,12 @@
+{
+  "name": "linkini",
+  "interface": {"displayName": "Linkini"},
+  "plugins": [
+    {
+      "name": "linkini",
+      "source": {"source": "local", "path": "./plugins/linkini"},
+      "policy": {"installation": "AVAILABLE", "authentication": "ON_USE"},
+      "category": "Design"
+    }
+  ]
+}

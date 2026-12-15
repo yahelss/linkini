@@ -1,0 +1,4 @@
+interface:
+  display_name: "Linkini"
+  short_description: "Поделиться прототипом через Yandex Cloud"
+  default_prompt: "Используй $linkini, чтобы выложить готовый прототип в командный бакет и дать ссылку для коллег."
