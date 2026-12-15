@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Publish a static preview to an existing Yandex Object Storage bucket."""
 import argparse
+from jsrefs import script_urls
 import datetime as dt
 import hashlib
 import ipaddress
@@ -41,9 +42,16 @@ class Links(HTMLParser):
     def __init__(self):
         super().__init__()
         self.refs = []
+        self.scripts = []
+        self.script = False
         self.style = False
     def handle_starttag(self, tag, attributes):
         attr = dict(attributes)
+        if tag=='script':
+            self.script=attr.get('type','').lower().split(';')[0] in ('','text/javascript','module','application/javascript')
+        for k,v in attributes:
+            if v and k.startswith('on'):
+                self.scripts.append(v)
         if tag == 'style':
             self.style = True
         if tag == 'base':
@@ -57,31 +65,50 @@ class Links(HTMLParser):
         if attr.get('srcset') and 'data:' not in attr['srcset']:
             self.refs.extend(s.split()[0] for s in attr['srcset'].split(',') if s.strip())
     def handle_endtag(self, tag):
+        if tag=='script':
+            self.script=False
         if tag == 'style':
             self.style = False
     def handle_data(self, value):
+        if self.script:
+            self.scripts.append(value)
         if self.style:
             self.refs.extend(refs_css(value))
 
 def validate_refs(file, data, names):
-    if file.lower().endswith('.css'):
+    scripts=[]
+    if file.lower().endswith(('.js','.mjs')):
+        scripts=[data]
+        refs=[]
+    elif file.lower().endswith('.css'):
         refs = refs_css(data)
     else:
         html = Links()
         html.feed(data)
         html.close()
         refs = html.refs
+        scripts=html.scripts
+    for script in scripts:
+        for kind,ref in script_urls(script):
+            check(kind!='unknown',f'{file}: динамический адрес {ref} не проверен. Используйте явный локальный путь или соберите автономный HTML.')
+            if kind=='module' and not ref.startswith(('./','../','/','data:')) and ':' not in ref:
+                raise Stop(f'{file}: нужен собранный модуль с относительным путём.')
+            base='index.html' if kind=='document' and file.lower().endswith(('.js','.mjs')) else file
+            validate_url(base,ref,names)
     for ref in set(refs):
-        ref = ref.strip()
-        if not ref or ref.lower().startswith(('data:','#','%23')):
-            continue
-        u = urlsplit(ref)
-        check(not u.scheme and not u.netloc, f'{file} подключает внешний ресурс. Соберите его локально.')
-        path = unquote(u.path)
-        check(not path.startswith('/') and '\\' not in path, f'{file} ссылается на корень. Нужна сборка с относительными путями (base="./").')
-        if path:
-            target = posixpath.normpath(posixpath.join(posixpath.dirname(file),path))
-            check(target in names, f'В сборке отсутствует ресурс {target[:120]!r}. Выберите папку dist или автономный HTML.')
+        validate_url(file,ref,names)
+
+def validate_url(file,ref,names):
+    ref = ref.strip()
+    if not ref or ref.lower().startswith(('data:','#','%23')):
+        return
+    u = urlsplit(ref)
+    check(not u.scheme and not u.netloc, f'{file} подключает внешний ресурс. Соберите его локально.')
+    path = unquote(u.path)
+    check(not path.startswith('/') and '\\' not in path, f'{file} ссылается на корень. Нужна сборка с относительными путями (base="./").')
+    if path:
+        target = posixpath.normpath(posixpath.join(posixpath.dirname(file),path))
+        check(target in names, f'В сборке отсутствует ресурс {target[:120]!r}. Выберите папку dist или автономный HTML.')
 
 def snapshot(source, dest):
     check(not source.is_symlink() and source.exists(), 'Нужен существующий HTML или каталог сборки без симлинков.')
@@ -123,7 +150,7 @@ def snapshot(source, dest):
                     add(src,name)
         visit(source)
     for name,(path,*_) in files.items():
-        if name.lower().endswith(('.html','.css')):
+        if name.lower().endswith(('.html','.css','.js','.mjs')):
             validate_refs(name,path.read_text(encoding='utf-8-sig'),files)
     return files,total
 
@@ -216,6 +243,27 @@ def verify_signed(url,host,bucket,key,ttl):
     check(expiry>dt.datetime.now(dt.timezone.utc),'Срок ссылки истёк.')
     return expiry.astimezone().isoformat(timespec='seconds')
 
+def private_host(host):
+    check(host and len(host)<254 and re.fullmatch(r'(?:[a-z0-9][a-z0-9-]*\.)+[a-z]{2,}',host)
+          and host not in ('api.cloud.yandex.net','storage.yandexcloud.net')
+          and 'preprod' in re.split('[.-]',host),'Укажите проверенный DNS-хост препрода без схемы и порта.')
+    return host
+
+def storage_host(a):
+    if a.environment=='preprod':
+        return private_host(a.storage_host)
+    check(a.environment=='production','Явно укажите окружение.')
+    return 'storage.yandexcloud.net'
+
+def verify_console(a,files,url):
+    host=storage_host(a)
+    check(len(files)==1 and a.bucket and re.fullmatch('[a-z0-9][a-z0-9-]{1,61}[a-z0-9]',a.bucket)
+          and a.object and re.fullmatch(r'[A-Za-z0-9_-]+\.html',a.object),'Проверьте бакет и имя HTML.')
+    expiry=verify_signed(url,host,a.bucket,a.object,3600*a.hours)
+    fetch(url.split('?')[0],None,private=True)
+    delivery=fetch(url,files['index.html'],download=True)
+    return dict(bucket=a.bucket,object=a.object,delivery=delivery,expires=expiry)
+
 def cli(a,files):
     check(a.folder and re.fullmatch('[a-z0-9]{20}',a.folder) and a.bucket and re.fullmatch('[a-z0-9][a-z0-9-]{1,61}[a-z0-9]',a.bucket),'Укажите точные --folder и --bucket без точек.')
     check(a.profile,'Укажите проверенный профиль yc через --profile.')
@@ -226,8 +274,15 @@ def cli(a,files):
     check(config('folder-id')==a.folder,'Каталог профиля yc не совпадает с запрошенным.')
     endpoint=config('endpoint')
     storage=config('storage-endpoint')
-    host='storage.yandexcloud.net'
-    check(endpoint in ('','api.cloud.yandex.net','api.cloud.yandex.net:443') and storage.rstrip('/') in ('',host,host+':443','https://'+host,'https://'+host+':443'),'Профиль не соответствует публичному Yandex Cloud.')
+    if a.environment=='preprod':
+        host=storage_host(a)
+        api=private_host(a.api_host)
+        check(api!=host and endpoint in (api,api+':443') and storage.rstrip('/') in (host,host+':443','https://'+host,'https://'+host+':443'),'Профиль yc не соответствует указанным хостам препрода.')
+    elif a.environment=='production':
+        host='storage.yandexcloud.net'
+        check(endpoint in ('','api.cloud.yandex.net','api.cloud.yandex.net:443') and storage.rstrip('/') in ('',host,host+':443','https://'+host,'https://'+host+':443'),'Профиль не соответствует публичному Yandex Cloud.')
+    else:
+        raise Stop('Укажите окружение.')
     meta=json.loads(yc(a,'bucket','get',a.bucket,'--full','--format','json','--folder-id',a.folder))
     check(meta.get('folder_id',meta.get('folderId'))==a.folder,'У бакета другой каталог.')
     check_bucket(a,meta)
@@ -235,6 +290,17 @@ def cli(a,files):
         check(a.gateway and re.fullmatch(r'https://[a-zA-Z0-9.-]+(?:/[a-zA-Z0-9_-]+)*',a.gateway),'Нужен согласованный HTTPS адрес SSO без завершающего слеша.')
     if a.action=='check':
         return {'result':'bucket-checked','mode':a.mode,'environment':a.environment}
+    if a.action=='view':
+        check(a.mode=='signed' and a.allow_bearer and len(files)==1,
+              'Для просмотра нужен один HTML и согласие на доступ по подписанной ссылке.')
+        key=a.object
+        check(key and re.fullmatch(r'(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.html',key),
+              'Укажите точный --object существующего HTML.')
+        url=yc(a,'s3','presign','s3://'+a.bucket+'/'+key,'--expires-in',str(a.hours*3600))
+        expires=verify_signed(url,host,a.bucket,key,a.hours*3600)
+        fetch(url.split('?')[0],None,private=True)
+        delivery=fetch(url,files['index.html'])
+        return dict(object=key,bucket=a.bucket,mode='signed',delivery=delivery,url=url,expires=expires)
     root=f'{a.prefix}/{a.slug}-{secrets.token_hex(8)}/'
     print(f'Цель s3://{a.bucket}/{root} — при сбое проверьте содержимое до повтора.',file=sys.stderr)
     for name in sorted(files,key=lambda n:n=='index.html'):
@@ -244,7 +310,7 @@ def cli(a,files):
         yc(a,'s3api','put-object','--bucket',a.bucket,'--key',key,'--body',str(path),
            '--content-type',mime,'--content-disposition','inline','--cache-control','private, no-store','--storage-class','STANDARD')
     key=root+'index.html'
-    base='https://'+a.bucket+'.'+host+'/'
+    base=('https://'+host+'/'+a.bucket+'/' if a.environment=='preprod' else 'https://'+a.bucket+'.'+host+'/')
     result={'object':key,'bucket':a.bucket,'mode':a.mode}
     if a.mode=='signed':
         fetch(base+key,None,private=True)
@@ -267,10 +333,13 @@ def cli(a,files):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=['plan','check','publish'])
+    p.add_argument('action',choices=['plan','check','publish','verify','view'])
     p.add_argument('source',type=Path)
     p.add_argument('--mode',choices=['vpn','gateway','signed'],default='vpn')
-    p.add_argument('--environment',choices=['production'])
+    p.add_argument('--environment',choices=['production','preprod'])
+    p.add_argument('--api-host')
+    p.add_argument('--storage-host')
+    p.add_argument('--object')
     p.add_argument('--profile')
     p.add_argument('--folder')
     p.add_argument('--bucket')
@@ -282,6 +351,9 @@ def main():
     p.add_argument('--views',type=int,default=100)
     p.add_argument('--allow-bearer',action='store_true',help='Explicitly requested access for anyone with the URL')
     a=p.parse_args()
+    check(a.action!='view' or (a.mode=='signed' and a.allow_bearer and a.object),
+          'Для view нужны --mode signed --object и --allow-bearer.')
+    check(not a.object or a.action in ('view','verify'),'Параметр --object применим к view и verify.')
     check(a.views>=0 and all(re.fullmatch('[a-z0-9][a-z0-9-]{0,47}',s) for s in (a.slug,a.prefix)), 'Проверьте число открытий и имена (a-z, 0-9, дефис).')
     with tempfile.TemporaryDirectory(prefix='linkini-') as d:
         files,total=snapshot(a.source,Path(d))
@@ -292,8 +364,12 @@ def main():
             result=dict(files=list(files),bytes=total,put=len(files),views=a.views,
                         full_load_get=len(files)*a.views,traffic_gib=round(total*a.views/2**30,6),
                         note='Оценка полных открытий без кэша и повторов. Проверки, другие версии и расход аккаунта не учтены.')
+        elif a.action=='verify':
+            import getpass
+            check(sys.stdin.isatty(),'Откройте интерактивный терминал для ввода ссылки.')
+            result=verify_console(a,files,getpass.getpass('Подписанная ссылка (ввод скрыт): ').strip())
         else:
-            check(a.environment=='production','Явно укажите --environment production для публичного Yandex Cloud.')
+            check(a.environment,'Явно укажите --environment production или preprod.')
             result=cli(a,files)
         print(json.dumps(result,ensure_ascii=False,indent=2))
 
