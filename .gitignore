@@ -1,0 +1,9 @@
+team.json
+.env*
+*.pem
+*.key
+__pycache__/
+*.pyc
+.DS_Store
+*.zip
+.codex-logs/

@@ -1,4 +1,6 @@
 interface:
   display_name: "Linkini"
-  short_description: "Поделиться прототипом через Yandex Cloud"
-  default_prompt: "Используй $linkini, чтобы выложить готовый прототип в командный бакет и дать ссылку для коллег."
+  short_description: "Опубликовать прототип и получить ссылку"
+  default_prompt: "Используй $linkini. Опубликуй прототип и дай только ссылку."
+policy:
+  allow_implicit_invocation: true
