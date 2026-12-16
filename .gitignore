@@ -7,3 +7,7 @@ __pycache__/
 .DS_Store
 *.zip
 .codex-logs/
+view.json
+*.log
+*.p12
+*.pfx
