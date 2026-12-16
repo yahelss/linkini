@@ -1,6 +1,6 @@
 {
   "name": "linkini",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Проверка и публикация статических прототипов через Yandex Cloud Object Storage.",
   "skills": "./skills/",
   "interface": {

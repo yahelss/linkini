@@ -11,3 +11,5 @@ view.json
 *.log
 *.p12
 *.pfx
+profile.json
+linkini-profile*.json

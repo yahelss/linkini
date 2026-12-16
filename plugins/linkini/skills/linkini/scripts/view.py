@@ -6,10 +6,6 @@ from static_check import Stop, check, fetch, snapshot
 from guard import guard
 from object_acl import grant
 from dataclasses import dataclass
-# The only configuration is next to the installed skill, never in the project.
-CONFIG = Path(__file__).resolve().parents[1] / 'team.json'
-
-
 @dataclass(frozen=True)
 class Target:
     console: str
@@ -23,17 +19,34 @@ class Target:
         return f'https://{self.console}/folders/{self.folder}/storage/buckets/{self.bucket}'
 
 
-def load_target():
-    check(CONFIG.is_file() and not CONFIG.is_symlink(),
-          'Нет командного профиля. Установите командный ZIP или используйте обычный режим yc.')
-    check(CONFIG.stat().st_size <= 1024, 'Проверьте файл назначения команды.')
-    def fields(pairs):
-        check(len(pairs) == len(dict(pairs)), 'Повторяющееся поле в настройках.')
-        return dict(pairs)
-    v = json.loads(CONFIG.read_text(encoding='utf-8'), object_pairs_hook=fields)
-    check(isinstance(v,dict) and set(v)==set(Target.__annotations__) and
-          all(isinstance(s,str) for s in v.values()), 'Недопустимые поля в профиле команды.')
-    t = Target(**v)
+PROFILE = Path.home()/'.config'/'linkini'/'profile.json'
+LEGACY = Path(__file__).resolve().parents[1]
+FIELDS = {'console','api','storage','folder','bucket','prefix'}
+
+
+def unique(pairs):
+    check(len(pairs)==len(dict(pairs)), 'Повторяющееся поле в настройках.')
+    return dict(pairs)
+
+
+def read_config(path, expected):
+    check(not path.is_symlink() and path.is_file() and path.stat().st_size<=1536,
+          'Нужен небольшой файл профиля команды без симлинков.')
+    obj=json.loads(path.read_text(encoding='utf-8'),object_pairs_hook=unique)
+    check(isinstance(obj,dict) and set(obj)==expected and
+          all(isinstance(s,str) for s in obj.values()),'Неверный профиль. Не добавляйте ключи и пароли.')
+    return obj
+
+
+def legacy_pair(folder):
+    return {**read_config(folder/'team.json',FIELDS-{'prefix'}),
+            **read_config(folder/'view.json',{'prefix'})}
+
+
+def validate(obj):
+    scope=obj['prefix']
+    check(re.fullmatch('linkini-view-[a-f0-9]{20}-',scope),'Неверный префикс.')
+    t=Target(**{k:obj[k] for k in FIELDS-{'prefix'}})
     check(re.fullmatch(r'[a-z0-9]{20}', t.folder) and
           re.fullmatch(r'[a-z0-9][a-z0-9-]{1,61}[a-z0-9]', t.bucket),
           'Неверное назначение команды.')
@@ -45,7 +58,31 @@ def load_target():
               and re.split('[.-]',host)[0]==role,
               'Неподдерживаемый адрес препрода.')
     check(t.api.endswith(':443'), 'Укажите порт 443 для API.')
-    return t
+    return t,scope
+
+
+def settings():
+    if PROFILE.exists() or PROFILE.is_symlink():
+        return validate(read_config(PROFILE,FIELDS))
+    if (LEGACY/'view.json').exists():
+        return validate(legacy_pair(LEGACY))
+    raise Stop('Нет командного профиля. Установите файл настроек с внутренней страницы команды.')
+
+
+def configure(obj):
+    validate(obj)
+    check(not PROFILE.parent.is_symlink() and not PROFILE.is_symlink(),'Путь профиля не должен быть ссылкой.')
+    PROFILE.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+    data=json.dumps(obj,sort_keys=True,ensure_ascii=True)+'\n'
+    if PROFILE.exists():
+        check(read_config(PROFILE,FIELDS)==obj,'Сохранён другой профиль. Настройки не изменены.')
+        return
+    with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=PROFILE.parent,delete=False) as pending:
+        pending.write(data)
+    try:
+        os.link(pending.name,PROFILE)
+    finally:
+        os.unlink(pending.name)
 
 
 def source(root):
@@ -57,13 +94,6 @@ def source(root):
                 paths.append(f)
     check(len(paths)==1,'Уточните один итоговый HTML из текущей задачи.')
     return paths[0]
-
-def prefix():
-    p=CONFIG.with_name('view.json')
-    check(p.is_file() and not p.is_symlink() and p.stat().st_size<256,'Нет настроек постоянной ссылки.')
-    value=json.loads(p.read_bytes())
-    check(set(value)=={'prefix'} and re.fullmatch(r'linkini-view-[a-f0-9]{20}-',value['prefix']),'Неверный префикс.')
-    return value['prefix']
 
 def expect_policy(c,scope):
     for _ in range(45):
@@ -115,8 +145,7 @@ def share(path,local=False,check_only=False):
     with tempfile.TemporaryDirectory(prefix='linkini-') as tmp:
         item=prepare(path,Path(tmp))
         if local:return 'OK'
-        target=load_target()
-        scope=prefix()
+        target,scope=settings()
         name,url=address(target,scope,item)
         root=url.rsplit('/',1)[0]+'/'
         check(status(root) in ('401','403'),'Не подтверждён запрет просмотра списка.')
@@ -148,7 +177,17 @@ def main():
     group.add_argument('--local',action='store_true')
     group.add_argument('--check',action='store_true')
     group.add_argument('--copy',action='store_true')
+    group.add_argument('--configure',type=Path,metavar='FILE')
+    group.add_argument('--migrate',type=Path,metavar='OLD_SKILL_DIR')
+    group.add_argument('--profile-check',action='store_true')
     args=parser.parse_args()
+    if args.configure or args.migrate or args.profile_check:
+        check(not args.html,'Настройка выполняется отдельно от публикации.')
+        if args.configure:configure(read_config(args.configure,FIELDS))
+        if args.migrate:configure(legacy_pair(args.migrate))
+        settings()
+        print('OK')
+        return
     result=share(args.html or source(Path.cwd()),args.local,args.check)
     if args.copy:
         check(subprocess.run(['pbcopy'],input=result.encode(),timeout=8).returncode==0,'Ссылка не скопирована.')
